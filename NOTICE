@@ -1,0 +1,10 @@
+agent-manager
+Copyright 2026 the agent-manager authors
+
+This product includes software licensed to you under the Apache License,
+Version 2.0; a copy is provided in the LICENSE file. This repository bundles
+and vendors no third-party code: the tools it works with are installed
+separately by each user, and its only derived code is one credited
+MIT-licensed adaptation (ECC's strategic-compact logic, in
+agent_harness/context_policy.py). See THIRD_PARTY_NOTICES.md for the names
+and licences involved.

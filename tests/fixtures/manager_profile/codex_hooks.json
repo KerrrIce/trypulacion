@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": ": trypulacion-hook-form=1; '/opt/trypulacion/skills/trypulacion/bin/trypulacion-hook' --host codex SessionStart",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "an unrelated user hook the harness must never touch",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}

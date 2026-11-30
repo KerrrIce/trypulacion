@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""Launcher for the trypulacion skill: runs this checkout's unified manager.
+
+The skill directory is normally reached through a symlink in ~/.claude/skills or
+~/.agents/skills; resolving it finds the repository that holds the harness.
+This file must stay importable by old Pythons: it only finds a newer one.
+
+No --home is pinned here (item 7b): the profile directory is resolved by
+agent_harness.paths — TRYPULACION_HOME first (the former AGENT_MANAGER_HOME
+while it is unset), then this checkout's manager/ when it holds a config.json
+(the same directory this launcher used to pass explicitly), and otherwise the
+user's ~/.config/trypulacion/ (the former ~/.config/agent-manager/ while only
+it exists).
+"""
+import os
+import shutil
+import sys
+from pathlib import Path
+
+ROOT = Path(os.path.realpath(__file__)).parents[3]
+
+
+def modern_python():
+    """The harness needs Python 3.12+, but `python3` differs per directory under
+    pyenv (the system 3.9 outside the home directory)."""
+    override = os.environ.get("TRYPULACION_PYTHON") or os.environ.get("AGENT_MANAGER_PYTHON")
+    candidates = [override] if override else []
+    for minor in (14, 13, 12):
+        candidates += [f"/opt/homebrew/bin/python3.{minor}", f"/usr/local/bin/python3.{minor}",
+                       shutil.which(f"python3.{minor}")]
+    for candidate in candidates:
+        if candidate and os.access(candidate, os.X_OK):
+            return candidate
+    sys.exit("trypulacion needs Python 3.12 or newer; set TRYPULACION_PYTHON to one")
+
+
+if sys.version_info < (3, 12):
+    if os.environ.get("AGENT_MANAGER_REEXEC"):
+        sys.exit(f"trypulacion needs Python 3.12 or newer; {sys.executable} is {sys.version.split()[0]}")
+    os.environ["AGENT_MANAGER_REEXEC"] = "1"
+    python = modern_python()
+    os.execv(python, [python, os.path.realpath(__file__), *sys.argv[1:]])
+
+sys.path.insert(0, str(ROOT))
+from agent_harness.cli import main  # noqa: E402
+
+main(sys.argv[1:])

@@ -1,0 +1,18 @@
+{
+  "summary": "<Describe completed work and findings>",
+  "complete": false,
+  "checks": [
+    {
+      "command": "<Exact command executed>",
+      "passed": false,
+      "evidence": "<Observed result>"
+    }
+  ],
+  "risks": "<Remaining risks, limitations, blockers, or required operator decisions>",
+  "intermediate": [
+    {
+      "path": "<repo-relative path of a file left in the repository that is not a deliverable>",
+      "purpose": "<One line saying what this file is for>"
+    }
+  ]
+}

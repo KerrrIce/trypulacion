@@ -1,0 +1,94 @@
+{
+  "status": "complete",
+  "llm": {
+    "provider": "z-ai-coding",
+    "model": "glm-5.3"
+  },
+  "message": "Review complete: 1 finding(s) across 1 selected item(s).",
+  "summary": {
+    "files_reviewed": 1,
+    "comments": 1,
+    "total_tokens": 27717,
+    "input_tokens": 24240,
+    "output_tokens": 3477,
+    "cache_read_tokens": 19008,
+    "elapsed": "1m4s"
+  },
+  "tool_calls": {
+    "total": 2,
+    "by_tool": {
+      "code_comment": 1,
+      "file_read": 1
+    },
+    "failure": 0,
+    "failure_by_tool": {},
+    "failure_details": []
+  },
+  "comments": [
+    {
+      "path": "canary_window.py",
+      "content": "Off-by-one: `range(len(values) - size)` yields only `len(values) - size` start indices, so the last window is dropped. The spec (and this function's own docstring) requires exactly `len(values) - size + 1` entries, and the acceptance test `window_average([1, 2, 3], 2) == [1.5, 2.5]` currently fails — this returns `[1.5]`. Use `range(len(values) - size + 1)`. Note the empty-input case still works with the fix: `range(0 - 1 + 1)` is empty, so `window_average([], 1)` stays `[]`.",
+      "suggestion_code": "    for start in range(len(values) - size + 1):",
+      "existing_code": "    for start in range(len(values) - size):",
+      "start_line": 26,
+      "end_line": 26,
+      "thinking": "Let me analyze the code change carefully.\n\nThe task: Add `window_average(values, size)`: the average of every window of size consecutive values, oldest first. Acceptance: `window_average([1, 2, 3], 2) == [1.5, 2.5]`; a size below 1 raises ValueError.\n\nThe spec: for `size >= 1` the result has exactly `len(values) - size + 1` entries, so `window_average([1, 2, 3], 2)` is `[1.5, 2.5]` and `window_average([], 1)` is `[]`. A `size` below 1 is rejected with `ValueError`. The last window must never be dropped.\n\nThe implementation:\n\n```python\ndef window_average(values, size):\n    \"\"\"Return the average of every run of `size` consecutive values.\n\n    For `size` >= 1 the result has exactly `len(values) - size + 1` entries;\n    `window_average([1, 2, 3], 2)` is `[1.5, 2.5]`.\n    \"\"\"\n    if size < 1:\n        raise ValueError(\"size must be at least 1\")\n    averages = []\n    for start in range(len(values) - size):\n        window = values[start:start + size]\n        averages.append(sum(window) / len(window))\n    return averages\n```\n\nThe loop is `for start in range(len(values) - size):` — this iterates `start` from 0 to `len(values) - size - 1`. The number of iterations is `len(values) - size`. But the spec says it should be `len(values) - size + 1` entries. So this is an off-by-one error — the last window is dropped.\n\nLet's verify: `window_average([1, 2, 3], 2)`: `len(values) - size` = 3 - 2 = 1. So `range(1)` yields just `start=0`, window = [1, 2], average = 1.5. Result: `[1.5]`. But expected `[1.5, 2.5]`. So indeed, the code fails the acceptance criterion.\n\nThe fix: `range(len(values) - size + 1)`.\n\nAlso, there's a subtle issue: if `len(values) < size`, `len(values) - size` is negative, `range(negative)` is empty, so it returns `[]`. That's fine — an empty result for too-small inputs. Actually with the fix, `range(len(values) - size + 1)` for `len(values)=0, size=1` gives `range(0)` — empty, returns `[]`. Good.\n\nAnother minor point: `sum(window) / len(window)` — `len(window)` is always `size` since slices within range bounds are full. That's fine.\n\nSo the key bug is the off-by-one: `range(len(values) - size)` should be `range(len(values) - size + 1)`.\n\nThis is a critical bug — fails the stated acceptance test. Let me report it.\n\nShould I check the test file? The other_changed_files is empty, so no test file changes. Let me maybe search for the test to confirm. Actually, the review_files only includes canary_window.py. The stage check is `python3 -m unittest tests.test_canary_window`. I could look at the test file for context, but the spec is clear enough. The comment must target the file in review_files.\n\nLet me formulate the comment:\n\n- Category: bug\n- Severity: critical\n- Existing code:\n```python\n    for start in range(len(values) - size):\n```\n- Suggestion:\n```python\n    for start in range(len(values) - size + 1):\n```\n\nContent: The loop drops the final window: `range(len(values) - size)` yields `len(values) - size` starts, but the spec (and the acceptance test `window_average([1, 2, 3], 2) == [1.5, 2.5]`) requires `len(values) - size + 1` entries. This code returns `[1.5]` for that input. Use `range(len(values) - size + 1)`.\n\nAlso, note the docstring says \"the result has exactly `len(values) - size + 1` entries\" — the code contradicts its own docstring. That reinforces the bug.\n\nI'll just make one comment since it's the single defect. I could double check the file for context first, but the diff is complete. Let me just verify the file content quickly — actually the diff shows the whole relevant portion. No need.\n\nLet me call code_comment and then task_done.",
+      "category": "bug",
+      "severity": "critical"
+    }
+  ],
+  "groups": [
+    {
+      "label": "canary_window.py",
+      "files": [
+        "canary_window.py"
+      ]
+    }
+  ],
+  "session_id": "599f161b-8c95-467c-9eee-a6ab609a7d07",
+  "manifest": {
+    "schema_version": "ocr.run-manifest/v1",
+    "run_id": "599f161b-8c95-467c-9eee-a6ab609a7d07",
+    "operation": "review",
+    "terminal_state": "complete",
+    "repository": {},
+    "input": {
+      "mode": "range",
+      "requested_from": "834c7fb2cdefb7528c5c1566f07bc0b6d564d48b",
+      "requested_head": "854e634b9ec0b42923d3bde530ab8742bebea89b",
+      "resolved_base": "834c7fb2cdefb7528c5c1566f07bc0b6d564d48b",
+      "resolved_head": "854e634b9ec0b42923d3bde530ab8742bebea89b",
+      "exact_range": "834c7fb2cdefb7528c5c1566f07bc0b6d564d48b..854e634b9ec0b42923d3bde530ab8742bebea89b",
+      "source_artifact_sha256": "ff8ca975d11705026b1cc468a199debf69f763499d61966d8736daa822c21bb1"
+    },
+    "execution": {
+      "ocr_version": "v1.13.6",
+      "provider": "z-ai-coding",
+      "model": "glm-5.3",
+      "configured_concurrency": 8,
+      "max_tool_request_times": 100,
+      "rule_config_sha256": "f3463a1822e849bd50fa4ba17bc23067e956e85e65b72a71f89bb8c8435cfd25",
+      "runtime_config_sha256": "24494780f80a6f7c4057caea1f0429cc22a60d5adcaf3a015a7e55cdef22017b"
+    },
+    "coverage": {
+      "selected": [
+        {
+          "item_id": "bbf9a2699fb02266506d0e10066d95134d1b3f1bdb3b3dd6cd21048c9752ae34",
+          "path": "canary_window.py",
+          "fingerprint": "fc52333d5490dd993e65fe9f8f5d482f2a184789179bf7b9173564d6d33a655e"
+        }
+      ],
+      "completed": [
+        {
+          "item_id": "bbf9a2699fb02266506d0e10066d95134d1b3f1bdb3b3dd6cd21048c9752ae34",
+          "path": "canary_window.py",
+          "fingerprint": "fc52333d5490dd993e65fe9f8f5d482f2a184789179bf7b9173564d6d33a655e"
+        }
+      ],
+      "reused": [],
+      "failed": [],
+      "waived": []
+    },
+    "elapsed_ms": 64051
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "numStartups": 17,
+  "installMethod": "unknown",
+  "mcpServers": {
+    "basic-memory": {
+      "type": "stdio",
+      "command": "basic-memory",
+      "args": ["server"],
+      "env": {
+        "BASIC_MEMORY_PATH": "/Users/example/Library/Application Support/basic-memory"
+      }
+    },
+    "github": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": {
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}"
+      }
+    }
+  }
+}

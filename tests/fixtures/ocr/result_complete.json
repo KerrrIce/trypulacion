@@ -1,0 +1,15 @@
+{
+  "session_id": "synthetic-0001",
+  "ocr_version": "1.13.6",
+  "summary": {
+    "total_files": 2,
+    "completed_files": 2,
+    "failed_files": 0,
+    "excluded_count": 0,
+    "files_reviewed": 2,
+    "total_comments": 0,
+    "duration_seconds": 12.5
+  },
+  "comments": [],
+  "warnings": []
+}

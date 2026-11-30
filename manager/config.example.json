@@ -1,0 +1,20 @@
+{
+  "roles": {
+    "worker": {
+      "runtime": "pi",
+      "model": "your-worker-model",
+      "effort": "high",
+      "fallback": {
+        "runtime": "codex",
+        "model": "your-fallback-model",
+        "effort": "high"
+      }
+    }
+  },
+  "integration_sources": {
+    "ecc": "~/src/ecc",
+    "superpowers": "~/src/superpowers",
+    "ponytail": "~/src/ponytail",
+    "pi_memory": "~/src/pi-memory"
+  }
+}

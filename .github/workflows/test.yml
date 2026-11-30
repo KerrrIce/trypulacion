@@ -1,0 +1,32 @@
+name: tests
+
+# The documented suite (README.md, docs/DEVELOPMENT.md, CONTRIBUTING.md):
+# fake model CLIs, real Seatbelt, no model calls, no credential material.
+# Tests that need an environment Actions cannot provide keep their existing
+# skip.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suite:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Suite
+        run: |
+          mkdir -p .test-tmp
+          env -u AGENT_MANAGER_JOB PATH="$(dirname "$(python3.14 -c 'import sys; print(sys.executable)')"):$PATH" GIT_CEILING_DIRECTORIES="$PWD/.test-tmp" PYTHONDONTWRITEBYTECODE=1 python3.14 -m unittest discover -s tests -v

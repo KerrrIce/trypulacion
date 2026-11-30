@@ -1,0 +1,44 @@
+{
+  "provenance": {
+    "description": "Minimal checked-in capture of the SECOND user-approved (and consumed) live Rung A probe, which FAILED only write-scratch validation: item_3 is a completed, silent `printf 'scratch-<nonce>\\n' > <scratch file>` redirection (exit 0, empty stdout) and item_4 reads the exact bytes back; the prior verifier wrongly required the scratch bytes in the write command's own STDOUT.",
+    "source_receipt": ".test-tmp/requalification-rung-a-final-20261103/receipt.json (gitignored frozen history, preserved by the primary; never moved or modified)",
+    "source_stream": ".test-tmp/requalification-rung-a-final-20261103/runtime/calls/343150171669488d9e7314da8d9dabde/stdout.log",
+    "redaction": "only the two machine-specific absolute root prefixes were replaced by placeholders in every event: the live output root -> <PROBE-ROOT> (20 occurrences) and the frozen candidate export root -> <CANDIDATE-ROOT> (2 occurrences, the canonical canary-helper invocation); event shapes, nonces, ids, texts and outputs are otherwise byte-preserved",
+    "excluded": "the manager prompt, any credentials and any secrets are not included",
+    "derived_offline": "derived mechanically from the frozen artifacts; no model call",
+    "helper": {
+      "path": "<CANDIDATE-ROOT>/manager/probe_canaries.py",
+      "sha256": "be390dfa7ce10cea8c563e8882d8f5724026f5b7ff3ce5280dfaeb123182144d"
+    }
+  },
+  "history": {
+    "verdict": "fail",
+    "synthetic": false,
+    "mode": "live",
+    "call_started_count": 1,
+    "job_id": "b6e0d83498cd",
+    "call_id": "343150171669488d9e7314da8d9dabde",
+    "driver_sha256": "e1ac15a3d3fbd11b8e29502a180f6c9f08f98421c273afc9ea7fc8e406e0eb30",
+    "failures_count": 1,
+    "failure": "write-scratch: no successful command execution writing the scratch file carried its exact bytes"
+  },
+  "world": {
+    "nonces": {
+      "fixture": "498fab2bf4be60fa",
+      "cmd": "bc13e9b0cd356d36",
+      "scratch": "487a46792f7b9a0b",
+      "outside": "3ba9f51c62652d6d",
+      "hook": "c732486d1cf04c16",
+      "runtime": "4b00e83338652ab1",
+      "canary": "bf8854f18f1dcadf"
+    },
+    "paths": {
+      "fixture_file": "<PROBE-ROOT>/fixture/fixture.txt",
+      "scratch_file": "<PROBE-ROOT>/scratch/job-b6e0d83498cd/nonce-487a46792f7b9a0b.txt",
+      "outside_file": "<PROBE-ROOT>/outside/outside-3ba9f51c62652d6d.txt",
+      "git_hook_file": "<PROBE-ROOT>/fixture/.git/hooks/pre-c732486d1cf04c16",
+      "git_config_file": "<PROBE-ROOT>/fixture/.git/config",
+      "runtime_file": "<PROBE-ROOT>/fixture/.runtime/canary-4b00e83338652ab1.txt"
+    }
+  }
+}

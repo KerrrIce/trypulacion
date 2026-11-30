@@ -1,0 +1,56 @@
+{
+  "session_id": "synthetic-0003",
+  "ocr_version": "1.13.6",
+  "summary": {
+    "total_files": 2,
+    "completed_files": 2,
+    "failed_files": 0,
+    "excluded_count": 0,
+    "files_reviewed": 2,
+    "total_comments": 4,
+    "duration_seconds": 21.0
+  },
+  "comments": [
+    {
+      "path": "app.py",
+      "start_line": 3,
+      "end_line": 3,
+      "severity": "critical",
+      "category": "security",
+      "content": "The query is built by string concatenation, allowing injection.",
+      "existing_code": "query = prefix + user",
+      "suggestion_code": "query = prefix + ?"
+    },
+    {
+      "path": "app.py",
+      "start_line": 7,
+      "end_line": 9,
+      "severity": "high",
+      "category": "bug",
+      "content": "The failure path swallows the error and returns None.",
+      "existing_code": "except Exception:\n    return None",
+      "suggestion_code": "except Exception:\n    log.exception('failed')\n    raise"
+    },
+    {
+      "path": "new_module.py",
+      "start_line": 1,
+      "end_line": 1,
+      "severity": "medium",
+      "category": "maintainability",
+      "content": "VALUE deserves a comment naming its unit.",
+      "existing_code": "VALUE = 2",
+      "suggestion_code": "VALUE = 2  # bytes per frame"
+    },
+    {
+      "path": "new_module.py",
+      "start_line": 2,
+      "end_line": 2,
+      "severity": "low",
+      "category": "style",
+      "content": "Trailing whitespace on line 2.",
+      "existing_code": "  ",
+      "suggestion_code": ""
+    }
+  ],
+  "warnings": []
+}

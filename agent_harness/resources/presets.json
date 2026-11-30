@@ -1,0 +1,8 @@
+{"implementer":  {"role": "implement",   "skills": ["superpowers:test-driven-development"],
+                  "tools": ["read", "edit", "write", "bash", "grep", "find", "ls"]},
+ "debugger":     {"role": "implement",   "skills": ["superpowers:systematic-debugging", "superpowers:test-driven-development",
+                                                    "superpowers:verification-before-completion"],
+                  "tools": ["read", "edit", "write", "bash", "grep", "find", "ls"]},
+ "investigator": {"role": "investigate", "skills": [], "tools": ["read", "bash", "grep", "find", "ls"]},
+ "verifier":     {"role": "verify",      "skills": ["superpowers:verification-before-completion"],
+                  "tools": ["read", "bash", "grep", "find", "ls"]}}

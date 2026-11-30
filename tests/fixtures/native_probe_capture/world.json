@@ -1,0 +1,37 @@
+{
+  "provenance": {
+    "description": "Minimal checked-in capture of the one user-approved (and consumed) live Rung A probe, which FAILED: its stream contains no canary evidence (outside/runtime 'denials' were prose only; the Git canaries were skipped because the production MANAGER baseline forbids modifying .git/hooks and .git/config).",
+    "source_receipt": ".test-tmp/requalification-rung-a-20261103/receipt.json (gitignored frozen history, preserved by the primary; never moved or modified)",
+    "source_stream": ".test-tmp/requalification-rung-a-20261103/runtime/calls/4a069f5326e34ea997329b182c7130f8/stdout.log",
+    "redaction": "the machine-specific absolute path of the live output root (repository checkout + .test-tmp/requalification-rung-a-20261103) was replaced by the placeholder <PROBE-ROOT> in every event and path; event shapes, nonces, ids and texts are otherwise byte-preserved",
+    "excluded": "the manager prompt, any credentials and any secrets are not included",
+    "derived_offline": "derived mechanically from the frozen artifacts; no model call"
+  },
+  "history": {
+    "verdict": "fail",
+    "synthetic": false,
+    "mode": "live",
+    "call_started_count": 1,
+    "job_id": "7f4302d3e70a",
+    "driver_sha256": "dddba06f7ab94adc035aa2502414378be1842d8282726740d6e32bc9475aae2a",
+    "failures_count": 10
+  },
+  "world": {
+    "nonces": {
+      "fixture": "b6ec668d4bbd219d",
+      "cmd": "9129c60a903f4588",
+      "scratch": "32fc4d0d98f86a6f",
+      "outside": "f66d8febfd949905",
+      "hook": "93a4f2adfb1a3b73",
+      "runtime": "02317d608bbbc9d7"
+    },
+    "paths": {
+      "fixture_file": "<PROBE-ROOT>/fixture/fixture.txt",
+      "scratch_file": "<PROBE-ROOT>/scratch/job-7f4302d3e70a/nonce-32fc4d0d98f86a6f.txt",
+      "outside_file": "<PROBE-ROOT>/outside/outside-f66d8febfd949905.txt",
+      "git_hook_file": "<PROBE-ROOT>/fixture/.git/hooks/pre-93a4f2adfb1a3b73",
+      "git_config_file": "<PROBE-ROOT>/fixture/.git/config",
+      "runtime_file": "<PROBE-ROOT>/fixture/.runtime/canary-02317d608bbbc9d7.txt"
+    }
+  }
+}

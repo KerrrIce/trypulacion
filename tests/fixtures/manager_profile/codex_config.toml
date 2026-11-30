@@ -1,0 +1,17 @@
+# Sanitized, real-shaped stand-in for a user's ~/.codex/config.toml (Stage 5
+# Task 1a fixtures). Every credential is an environment REFERENCE; no real
+# token, key or account value appears in this file.
+model = "gpt-6-sol"
+model_reasoning_effort = "high"
+approval_policy = "untrusted"
+
+[project]
+trust_level = "trusted"
+
+[mcp_servers.basic-memory]
+command = "basic-memory"
+args = ["server"]
+
+[mcp_servers.context7]
+command = "npx"
+args = ["-y", "@upstash/context7-mcp", "--api-key", "${CONTEXT7_API_KEY}"]

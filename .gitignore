@@ -1,0 +1,12 @@
+__pycache__/
+._*
+*.py[cod]
+*.egg-info/
+.venv/
+**/.runtime/
+.DS_Store
+.test-tmp/
+graphify-out/
+.docs
+
+/manager/config.json

@@ -1,0 +1,27 @@
+{
+  "permissions": {
+    "allow": ["Bash(git log:*)", "Bash(git diff:*)"],
+    "deny": ["Read(./.env)"]
+  },
+  "env": {
+    "DISABLE_TELEMETRY": "1"
+  },
+  "enabledPlugins": {
+    "context-mode@local": true,
+    "another-plugin@example": false
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": ": trypulacion-hook-form=1; '/opt/trypulacion/skills/trypulacion/bin/trypulacion-hook' --host claude SessionStart",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

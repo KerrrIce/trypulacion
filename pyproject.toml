@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trypulacion"
+version = "0.8.0"
+description = "A manager for AI coding agents on macOS: delegates work to sandboxed worker CLIs (Claude Code, Codex, Pi, jcode), reviews every change, and keeps going through usage limits"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.12"
+dependencies = []
+
+# `agent-manager` is the deprecated former name of the command (Publish 3);
+# both entry points run the same main.
+[project.scripts]
+trypulacion = "agent_harness.cli:main"
+agent-manager = "agent_harness.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["agent_harness*"]
+
+[tool.setuptools.package-data]
+agent_harness = ["resources/*.md", "resources/*.ts", "resources/*.sh", "resources/*.json", "templates/*.json", "plugins/*/resources/*"]

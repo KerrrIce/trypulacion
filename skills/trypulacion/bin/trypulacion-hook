@@ -1,0 +1,1286 @@
+#!/usr/bin/env python3
+"""The trypulacion host hook: SessionStart status (with post-compaction
+state re-injection, Stage 5 Task 4), the edit guard, the waiting discipline
+(polling guard and start reminder), the Git write guard (Tasks 1-4) — the
+shell guards cover Context Mode's command-running tools too (Stage 5 Task
+6b) — the bounded prompt-capture spool (Stage 5 Task 2b) and the one-shot
+compaction reminder (Stage 5 Task 5).
+
+Standalone on purpose: standard library only, Python >= 3.8 (it runs under
+/usr/bin/python3 -I), never imports agent_harness and never starts the
+harness CLI. It resolves the profile directory and its runtime state the
+same way agent_harness.paths does (TRYPULACION_HOME, or the former
+AGENT_MANAGER_HOME while it is unset, the checkout's manager/ while it holds a
+config.json, then the user's home — item 7b), so
+it always watches the profile the launcher's commands operate on, and it
+reads the harness runtime (locks, calls, loops, job claims)
+and its only writes are ONE bounded JSON line appended to a per-session
+spool file under controller storage — a captured prompt or a compaction
+record — and only for a folder whose interactive session is enrolled, plus
+the empty WAL file SQLite's read-only WAL protocol asks for beside the
+runtime store when a writer's close removed it (SQLite may then add its own
+-shm; the store is only ever opened read-only; see job_claim). This can happen
+from any folder the guards run in, not only managed ones. Any
+failure means silence: the write sandbox is the security boundary, hooks
+are guard rails and fail open.
+"""
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+#: The checkout this script lives in, like the launcher: ROOT holds both
+#: skills/trypulacion/bin (this script) and manager/.runtime.
+ROOT = Path(os.path.realpath(__file__)).parents[3]
+LAUNCHER = ROOT / "skills" / "trypulacion" / "bin" / "trypulacion"
+
+#: Item 7b: the profile directory and its runtime state, resolved exactly as
+#: agent_harness.paths resolves them (this file may not import it — pinned by
+#: tests.test_hooks.HookProfileResolutionTests against the resolver itself, so
+#: the two cannot drift apart): TRYPULACION_HOME first (the former
+#: AGENT_MANAGER_HOME while it is unset), then this checkout's manager/ while it
+#: holds a config.json — the development setup this hook and the launcher always
+#: used — and otherwise the user's ~/.config/trypulacion/ with state under
+#: ~/.local/state/trypulacion/ (the former agent-manager folders while only they
+#: exist; nothing is moved). The hook has no argv, so it
+#: follows the default resolution; an explicit --home on a harness command
+#: still wins inside that command (the launcher it invokes resolves its own).
+#: The guards, the SessionStart status, the enrollment markers and the prompt
+#: spool all read and write the resolved profile's state root, never a pinned
+#: checkout: a profile chosen by the environment must not leave this hook
+#: watching (or writing) the wrong runtime.
+ENV_HOME = "TRYPULACION_HOME"
+LEGACY_ENV_HOME = "AGENT_MANAGER_HOME"
+PROFILE_NAME = "trypulacion"
+LEGACY_PROFILE_NAME = "agent-manager"
+
+
+def _xdg_root(variable, fallback):
+    base = Path(os.environ.get(variable, ""))
+    return base if base.is_absolute() else fallback
+
+
+def _with_legacy_fallback(new, legacy):
+    """The former folder while only it exists (paths._with_legacy_fallback)."""
+    if not new.exists() and legacy.exists():
+        return legacy
+    return new
+
+
+def _user_profile_root():
+    return _xdg_root("XDG_CONFIG_HOME", Path.home() / ".config") / PROFILE_NAME
+
+
+def _user_state_root():
+    return _with_legacy_fallback(_xdg_root("XDG_STATE_HOME", Path.home() / ".local" / "state") / PROFILE_NAME,
+                                _xdg_root("XDG_STATE_HOME", Path.home() / ".local" / "state") / LEGACY_PROFILE_NAME)
+
+
+def _state_root(home):
+    """The state root of a profile home: <home>/.runtime, except the user
+    profile (either name), whose state lives under the XDG state root
+    (paths.state_root)."""
+    config = _xdg_root("XDG_CONFIG_HOME", Path.home() / ".config")
+    if home.resolve() in ((config / PROFILE_NAME).resolve(), (config / LEGACY_PROFILE_NAME).resolve()):
+        return _user_state_root()
+    return home / ".runtime"
+
+
+def _resolve_profile():
+    """(profile home, state root) by the resolver's order; see paths.py."""
+    for variable in (ENV_HOME, LEGACY_ENV_HOME):
+        override = os.environ.get(variable, "")
+        if override:
+            home = Path(os.path.expanduser(override))
+            return home, _state_root(home)
+    checkout = ROOT / "manager"
+    if (checkout / "config.json").is_file():
+        return checkout, _state_root(checkout)
+    config = _xdg_root("XDG_CONFIG_HOME", Path.home() / ".config")
+    home = _with_legacy_fallback(config / PROFILE_NAME, config / LEGACY_PROFILE_NAME)
+    return home, _state_root(home)
+
+
+PROFILE, RUNTIME = _resolve_profile()
+
+EVENTS = ("SessionStart", "PreToolUse", "PostToolUse", "UserPromptSubmit", "PostCompact")
+HOSTS = ("claude", "codex", "pi", "jcode")
+
+#: The one allowed wait form (the token plan's settled wording). Never poll
+#: with new short waits while a previous wait command is still alive. Codex
+#: waits coalesced inside one cell (s5-coalesced-waiting): one bounded
+#: functions.exec cell (first-line // @exec pragma, initial yield 600000 ms)
+#: owns the single worker-wait process and loops over tools.write_stdin
+#: (at most 60000 ms per empty poll) with a notify heartbeat every 45000 ms
+#: through the setTimeout helper; if that outer cell yields anyway, the
+#: host's own functions.wait re-waits the same cell_id — completion or new
+#: output may return sooner.
+WAIT_COMMAND = "{launcher} worker wait {ident} --timeout {timeout} --show"
+CLAUDE_WAIT = ("Claude Code: run it as one background command (run_in_background); "
+               "you are notified when it exits.")
+CODEX_WAIT = ("Codex: read the Coalesced Codex waiting section in context.md beside "
+              "the core skill first, then run it once and keep waiting on that same "
+              "running shell session: one functions.exec cell (first-line pragma "
+              "// @exec: {\"yield_time_ms\": 600000}, 10 minutes, when that interface "
+              "is available) owns the whole wait and loops over "
+              "tools.write_stdin({session_id, chars: \"\", yield_time_ms: 60000}) on "
+              "that same session_id with a notify heartbeat every 45000 ms through "
+              "the setTimeout helper (not a nested tools function; no setInterval "
+              "exists, re-arm setTimeout) cleared by clearTimeout in finally — "
+              "preserve every nonempty output and the real exit/error, never start "
+              "a second cell or wait process, and no arbitrary sleep hides "
+              "completion; if the outer cell still yields, keep that same cell_id "
+              "and call the host's own tool functions.wait({cell_id, "
+              "yield_time_ms: 60000}) on it; completion or new output may return "
+              "sooner, keep normal interruption, and start the next wait only "
+              "after it exits 2.")
+NO_EDIT_LINE = "Do not edit this repository while a worker call or loop runs."
+
+#: The editing tools the PreToolUse guard covers: Claude's four names, plus
+#: Codex's apply_patch (Codex also maps edit operations to Edit or Write;
+#: HOOK_PROTOCOL_EVIDENCE.md).
+#: shortcut: shell edits (sed -i, > redirects) are outside this edit-tool
+#: guard; revisit only if shell-edit coverage is required.
+EDIT_TOOLS = frozenset(("Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"))
+
+#: The controller's drafts folders in a repository: the current name and the
+#: former one (Publish 3), treated the same by the edit guard and by
+#: uses_harness.
+DRAFT_NAMES = (".trypulacion", ".agent-manager")
+
+#: Stage 5 Task 6b: Context Mode's command-running MCP tools. The manager
+#: hosts run Context Mode as a plugin; its tools run shell commands that the
+#: Bash matcher never sees, so the guards must recognize them by name. The
+#: names were verified offline: Claude Code prefixes plugin MCP tools
+#: mcp__plugin_<plugin>_<server>__<tool> (the installed claude binary's own
+#: plugin allow rules spell them mcp__plugin_claude-test_browser__...), and
+#: codex-cli 0.166.0 keeps standard mcp__<server>__<tool> ids for
+#: plugin-provided MCP tools (its own usage text, read from the binary).
+#: ctx_batch runs every string of `commands` through sh -c. ctx_execute's
+#: language schema is z.enum(EXEC_LANGUAGES).or(z.string()) — ANY PATH
+#: runtime — and a runtime language runs [runtime, "-c", code] (checkout
+#: 157464a3, src/core/tools/execute.ts), so review 59821c5c09f5 made the
+#: rule conservative: every language except the known non-shell interpreters
+#: in CTX_SCRIPT_LANGUAGES is treated as shell-reaching, and a missing or
+#: non-string language too. For those exempt interpreters the guards are
+#: guard rails only — the write sandbox is the boundary (docs/INTEGRATIONS.md).
+CTX_EXECUTE_TOOLS = frozenset((
+    "mcp__plugin_context-mode_context-mode__ctx_execute",
+    "mcp__plugin_context-mode_context-mode__ctx_batch",
+    "mcp__context-mode__ctx_execute",
+    "mcp__context-mode__ctx_batch"))
+
+#: The ctx_execute languages that run a written script FILE through a known
+#: non-shell interpreter (Context Mode's SCRIPT_EXT at 157464a3: javascript,
+#: typescript, python — and powershell, which also gets a script file but a
+#: .ps1 reaches git just as freely, so it stays guarded). Matched
+#: case-insensitively and whitespace-trimmed.
+CTX_SCRIPT_LANGUAGES = frozenset(("javascript", "typescript", "python"))
+
+#: The apply_patch lines that name a file; a Move to names the destination of
+#: the preceding Update, so both the source and the destination are targets.
+PATCH_MARKERS = ("*** Add File: ", "*** Update File: ", "*** Delete File: ",
+                 "*** Move to: ")
+
+STOP_COMMAND = "{launcher} worker stop {ident}"
+
+#: Stage 5 Task 4, post-compaction re-injection. On SessionStart with
+#: source == "compact" (both hosts: the installed matcher covers compact;
+#: the installed codex-cli 0.166.0 carries the same source enum and accepts
+#: additionalContext, verified offline from its binary) the hook reads the
+#: state file the controller keeps (<runtime>/context/state/<session>
+#: /current.txt, at most STATE_FILE_MAX bytes) and emits it as
+#: additionalContext merged with the session-status lines into the ONE JSON
+#: object the event may print, prefixed with the file's mtime and the
+#: re-read instruction. It also appends one bounded host_compaction record
+#: to the session spool, which the controller ingests as a host_compaction
+#: event. Codex's mid-turn PostCompact event exists but its output schema
+#: carries no additionalContext, so there the hook only records the
+#: compaction (the harness-command notice takes over) and stays silent.
+#: No SQLite, no transcript scan, no model, never the summary text.
+STATE_FILE_MAX = 32 * 1024
+COMPACT_SOURCE = "compact"
+STATE_HINT = ("Host context was compacted. Authoritative harness state below "
+              "(state file written %s); it wins over the compacted summary. "
+              "Instruction: run `trypulacion interactive state` before any "
+              "dispatch or acceptance if workers may have changed since.")
+STATE_MISSING_HINT = ("Host context was compacted. No authoritative state file is "
+                       "available yet; instruction: run `trypulacion interactive "
+                       "state` before any dispatch or acceptance if workers may have "
+                       "changed since.")
+
+#: Stage 5 fix: what the re-injected block covers, and what may be newer.
+#: The controller writes a coverage sidecar (current.json) beside the state
+#: file — built_at and the session spool's byte offset already ingested when
+#: the block was built — so the hook can also list the user requests
+#: captured AFTER the block (the live Part A1 failure: a correction spooled
+#: by UserPromptSubmit but never ingested, because no harness command ran
+#: between it and the compaction, was silently missing from the re-injected
+#: block). Bounded: the sidecar read, the spool scan, each listed request,
+#: the entry count and the section size all cap; a missing or unreadable
+#: sidecar or spool fails open to the block plus the age line alone.
+CAPTURED_HEADING = ("User requests captured after this block was built "
+                    "(not yet ingested by the controller)")
+CAPTURED_MAX_ENTRIES = 20
+CAPTURED_MAX_BYTES = 4096
+CAPTURED_TEXT_MAX = 500
+CAPTURED_SCAN_MAX = 262144
+COVERAGE_READ_MAX = 4096
+STATE_AGE_LINE = ("built %d s ago; run `trypulacion interactive state` "
+                  "before dispatching or accepting")
+
+#: Stage 5 Task 2b, bounded prompt capture. On UserPromptSubmit (Claude
+#: Code's prompt event; the installed codex-cli 0.166.0 exposes the same
+#: event name and wire shape, verified offline from its binary) append ONE
+#: small JSON line to the enrolled session's spool under controller
+#: storage: session id, host, a bounded and redacted prompt, a host message
+#: reference, a fresh event id. No SQLite, no transcript scan, no model;
+#: the controller ingests the spool on its next command.
+SPOOL_PROMPT_MAX = 2000
+#: Stage 5 Task 5, the bounded compaction reminder. The controller's policy
+#: (adapted from ECC's strategic-compact; skills/trypulacion/context.md)
+#: writes advice.json next to current.txt when it recommends a native
+#: /compact at a phase boundary — or holds one for a pending approval or an
+#: unanswered user request. On UserPromptSubmit — BOTH hosts: Claude Code
+#: documents additionalContext for it, and the installed codex-cli 0.166.0's
+#: user-prompt-submit.command.output accepts
+#: UserPromptSubmitHookSpecificOutputWire.additionalContext (verified offline
+#: from its binary, like every host fact this hook relies on) — the hook
+#: delivers that reminder exactly ONCE per boundary_event_id, bounded to
+#: ADVICE_MAX bytes, remembering the delivery with ONE advice_shown line in
+#: the session spool (never SQLite). Codex PostCompact cannot carry it
+#: (post-compact.command.output has no additionalContext), which is why the
+#: prompt event delivers on both hosts. No transcript scan, no model; fail
+#: open, always.
+ADVICE_MAX = 600
+ADVICE_READ_MAX = 2048
+ADVICE_SPOOL_SCAN = 262144
+#: A NAME=value assignment whose NAME carries a credential part, in the
+#: bounded prompt text only (the standalone twin of context.redact_text's
+#: rule; kept small because this file may not import agent_harness).
+CREDENTIAL_ASSIGNMENT = re.compile(
+    r"(?i)\b([A-Za-z_][A-Za-z0-9_.-]*(?:key|token|secret|password|passwd|credential|auth)"
+    r"[A-Za-z0-9_.-]*)\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s,;]+)")
+
+#: Task 3, the waiting discipline. Foreground polling of `worker wait` spends
+#: a manager turn per peek; one background wait (Claude) or one long-lived
+#: wait session (Codex, never denied here) covers the whole call.
+QUICK_PEEK_SECONDS = 5
+WORKER_WAIT = re.compile(r"\bworker\s+wait\b")
+HARNESS_TOKEN = re.compile(r"(?:trypulacion|agent-manager)\S*")
+START_COMMANDS = ("worker start", "worker resume", "worker review")
+POLLING_DENY = ("Run the wait once in the background: %s "
+                "(run_in_background: true). You are notified when it ends.")
+
+#: Task 4, the Git write guard: AM-001 as code. The shell separators a
+#: command is split on before each part is examined for a git invocation.
+GIT_SPLIT = re.compile(r"&&|\|\||;|\||\n")
+GIT_OK_PREFIX = "AGENT_MANAGER_GIT_OK=1 "
+GIT_GLOBAL_VALUE_OPTIONS = frozenset(("-C", "-c", "--git-dir", "--work-tree"))
+GIT_GLOBAL_OPTIONS = frozenset(("--no-pager",))
+GIT_GLOBAL_EQUALS_PREFIXES = ("--git-dir=", "--work-tree=")
+DENIED_GIT_SUBCOMMANDS = frozenset((
+    "commit", "push", "reset", "clean", "rebase", "merge", "cherry-pick",
+    "revert", "am", "checkout", "switch", "restore", "pull", "update-ref"))
+STASH_READ_SUBCOMMANDS = frozenset(("list", "show"))
+WORKTREE_WRITE_SUBCOMMANDS = frozenset(("add", "remove", "prune"))
+BRANCH_WRITE_FLAGS = frozenset(("-d", "-D", "-m", "-M", "-f", "--delete"))
+TAG_LIST_FLAGS = frozenset(("-l", "--list"))
+GIT_WRITE_DENY = ("Refused the Git write '%s': this repository's history and "
+                  "working tree stay untouched unless the user asks (a guard "
+                  "against accidents, not a security control). Use it only when "
+                  "the user asked for this Git write in the current "
+                  "conversation; then start the command with the prefix "
+                  "'AGENT_MANAGER_GIT_OK=1 '.")
+
+
+def emit(event, **fields):
+    """One JSON object on stdout: the only output a hook ever produces."""
+    if event == "PreToolUse" and os.environ.get("JCODE_HOOK_TOOL_NAME") and fields.get("permissionDecision") == "deny":
+        print(fields.get("permissionDecisionReason", "blocked by trypulacion"), file=sys.stderr)
+        raise SystemExit(2)
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": event, **fields}}))
+
+
+def redact_assignments(text):
+    """Credential NAME=value assignments in `text` lose their values."""
+    return CREDENTIAL_ASSIGNMENT.sub(lambda m: m.group(1) + "=[redacted]", text)
+
+
+def prompt_spool(host, cwd, payload):
+    """UserPromptSubmit: append ONE bounded JSON line to the enrolled
+    session's spool file and return. The enrollment marker `interactive
+    session start` leaves under controller storage names the session; a
+    folder without one captures nothing. Fail open, always."""
+    root = repo_root(cwd)
+    if root is None:
+        return
+    marker = _read_json(RUNTIME / "context" / "enrolled" / (_key(root) + ".json"))
+    if not isinstance(marker, dict):
+        return
+    session_id = marker.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        return
+    prompt = payload.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        return
+    safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in session_id)
+    line = {"record": "user_prompt", "session_id": session_id, "host": host,
+            "prompt": redact_assignments(prompt[:SPOOL_PROMPT_MAX]),
+            "prompt_bytes": len(prompt),
+            "ref": str(payload.get("session_id") or payload.get("timestamp")
+                       or int(time.time())),
+            "event_id": uuid.uuid4().hex, "timestamp": time.time()}
+    try:
+        spool = RUNTIME / "context" / "spool" / (safe + ".jsonl")
+        spool.parent.mkdir(parents=True, exist_ok=True)
+        with spool.open("a") as handle:
+            handle.write(json.dumps(line) + "\n")
+    except OSError:
+        return  # fail open: capture trouble never breaks the prompt
+
+
+def _read_json(path):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _alive(pid):
+    """os.kill(pid, 0): PermissionError counts as alive (another user's process)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _key(root):
+    """The lock and claim key: sha256 of the root path, first 16 hex characters."""
+    return hashlib.sha256(str(root).encode()).hexdigest()[:16]
+
+
+def repo_root(path):
+    """The repository root of `path`, or None outside a Git repository.
+
+    Folder.lock hashes the resolved string `git rev-parse --show-toplevel`
+    prints, so the same resolution here keeps the keys equal for awkward
+    paths (spaces, non-ASCII, symlinked parents). `path` may sit in folders
+    that do not exist yet (a Write creates them), so start from the nearest
+    existing directory at or above it.
+    """
+    directory = Path(path)
+    while not directory.is_dir():
+        if directory.parent == directory:
+            return None
+        directory = directory.parent
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(directory), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=2,
+            env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    return str(Path(result.stdout.strip()).resolve())
+
+
+def active_call(runtime, root):
+    """The worker call holding root's lock, if it is really still running.
+
+    A crashed runner leaves state "running" behind; a dead pid means the call
+    is gone and the repository is editable again, so a hook must never block
+    forever on stale status.json. The model process (pid) and the runner
+    (runner_pid) are checked independently: either live process keeps the
+    call active (issue 026). The only exception is a just-started call that
+    has neither pid yet.
+    """
+    lock = _read_json(Path(runtime) / "locks" / (_key(root) + ".lock"))
+    if not isinstance(lock, dict) or not isinstance(lock.get("holder"), str):
+        return None
+    holder = lock["holder"]
+    status = _read_json(Path(runtime) / "calls" / holder / "status.json")
+    if not isinstance(status, dict):
+        return None
+    state = status.get("state")
+    if state not in ("starting", "running"):
+        return None
+    pids = (status.get("pid"), status.get("runner_pid"))
+    created = status.get("created_at")
+    young = isinstance(created, (int, float)) and time.time() - created < 30
+    if not any(_alive(pid) for pid in pids) \
+            and not (state == "starting" and all(pid is None for pid in pids) and young):
+        return None
+    spec = _read_json(Path(runtime) / "calls" / holder / "call.json")
+    title = spec.get("stage", {}).get("title") if isinstance(spec, dict) else None
+    return {"id": holder, "title": "" if title is None else str(title),
+            "since": lock.get("since")}
+
+
+def running_loop(runtime, root):
+    """A running fix loop whose folder is `root` or inside it, with a live driver."""
+    root = Path(root)
+    try:
+        records = sorted((Path(runtime) / "loops").glob("*/loop.json"))
+    except OSError:
+        return None
+    for path in records:
+        record = _read_json(path)
+        if not isinstance(record, dict) or record.get("state") != "running":
+            continue
+        folder = record.get("folder")
+        if not isinstance(folder, str):
+            continue
+        try:
+            place = Path(folder).resolve()
+        except OSError:
+            continue
+        if place != root and root not in place.parents:
+            continue
+        if not _alive(record.get("driver_pid")):
+            continue
+        return {"id": str(record.get("loop_id") or path.parent.name),
+                "current_call": record.get("current_call"),
+                "rounds_used": record.get("rounds_used")}
+    return None
+
+
+def job_claim(runtime, root):
+    """The headless job that claimed `root`, read-only from the runtime store.
+
+    The connection is read-only, always. Before it opens, one thing may be
+    created beside the store: an empty ``-wal`` file, when the store exists
+    and its WAL does not. That is the state a writer's close normally leaves
+    (the WAL checked back into the database, then the file deleted — observed
+    with the SQLite of python.org's and Homebrew's Python builds, not with this
+    project's pyenv build), and a read-only open of a WAL-mode database then
+    fails without that file — the hook stayed silent on every claim on the
+    GitHub runner. SQLite may add its own -shm beside it. SQLite's own read-only WAL
+    protocol creates the file in this case (3.22+: "...or those files can be
+    created"), so the hook does the same and nothing more: an empty WAL is
+    a valid, empty WAL to any writer that opens next, and the store itself
+    is never touched."""
+    try:
+        import sqlite3
+        from urllib.parse import quote
+        # The path is quoted, not interpolated raw: a runtime under a path
+        # with URI-special characters ('?', '#') must still open the store
+        # instead of failing open as "no claim" (027, finding 2).
+        store = Path(runtime) / "state.sqlite3"
+        wal = store.with_name(store.name + "-wal")
+        if store.is_file() and not wal.exists():
+            with wal.open("a"):
+                pass  # create empty; nothing is written
+        db = sqlite3.connect("file:%s?mode=ro" % quote(str(store)), uri=True)
+        try:
+            row = db.execute("SELECT value FROM meta WHERE key=?",
+                             ("claim_" + _key(root),)).fetchone()
+            if not row:
+                return None
+            claim = json.loads(row[0])
+            job_id = claim.get("job") if isinstance(claim, dict) else None
+            if not job_id:
+                return None
+            row = db.execute("SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
+            job = json.loads(row[0]) if row else {}
+        finally:
+            db.close()
+    except Exception:  # a missing or foreign store is simply no claim
+        return None
+    objective = str(job.get("objective") or "")
+    return {"id": str(job_id), "status": str(job.get("status") or ""),
+            "objective": objective[:80]}
+
+
+def uses_harness(root):
+    """Whether hooks apply in `root`: it has .trypulacion/ (or the former
+    .agent-manager/), or harness activity."""
+    if root and any((Path(root) / name).is_dir() for name in DRAFT_NAMES):
+        return True
+    return any(item is not None for item in
+               (active_call(RUNTIME, root), running_loop(RUNTIME, root),
+                job_claim(RUNTIME, root)))
+
+
+def _when(moment):
+    try:
+        return time.strftime("%H:%M", time.localtime(moment))
+    except (TypeError, ValueError, OverflowError):
+        return "?"
+
+
+def wait_line(host, ident):
+    """The exact single-wait command for `ident`, with the host's wait rule."""
+    timeout = claude_wait_seconds() if host == "claude" else 7200
+    command = WAIT_COMMAND.format(launcher=LAUNCHER, ident=ident, timeout=timeout)
+    return "%s (%s)" % (command, CLAUDE_WAIT if host == "claude" else CODEX_WAIT)
+
+
+#: Item 1 (NEXT_UPDATE_PLAN): the Claude Code manager's prompt cache lives one
+#: hour, so its one background wait must end before that — exit 2, the call
+#: still running — to be re-armed after a one-line answer. The profile key
+#: manager_cache_refresh_seconds (in the resolved profile's config.json)
+#: bounds it; this hook
+#: may not import agent_harness, so the default lives here too, and 7200
+#: stays the plain no-refresh wait.
+CLAUDE_WAIT_DEFAULT = 3480
+
+
+def claude_wait_seconds():
+    """The Claude wait timeout: the profile's manager_cache_refresh_seconds
+    from the resolved profile's config.json (standard library only, like
+    everything here), judged exactly as config.py judges it — a whole number
+    of seconds of at least 60, with no upper bound (a refresh past the call
+    deadline is harmless: the wait simply ends with the call); null turns
+    the refresh off (the plain 7200 wait), and the default is taught when
+    the file or key is missing, unreadable or under 60."""
+    document = _read_json(PROFILE / "config.json")
+    if not isinstance(document, dict) or "manager_cache_refresh_seconds" not in document:
+        return CLAUDE_WAIT_DEFAULT
+    value = document["manager_cache_refresh_seconds"]
+    if value is None:
+        return 7200
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 60:
+        return value
+    return CLAUDE_WAIT_DEFAULT
+
+
+def _enrolled_session(root):
+    """The enrolled session marker of a repository root, or None."""
+    if root is None:
+        return None
+    marker = _read_json(RUNTIME / "context" / "enrolled" / (_key(root) + ".json"))
+    return marker if isinstance(marker, dict) else None
+
+
+def compaction_spool(host, session_id, trigger):
+    """Append ONE bounded host_compaction record to the session's spool file.
+    Fail open, always: a capture failure never breaks the hook event."""
+    safe = "".join(ch if ch.isalnum() or ch in ".-_" else "_" for ch in session_id)
+    line = {"record": "host_compaction", "session_id": session_id, "host": host,
+            "trigger": str(trigger or COMPACT_SOURCE), "event_id": uuid.uuid4().hex,
+            "timestamp": time.time()}
+    try:
+        spool = RUNTIME / "context" / "spool" / (safe + ".jsonl")
+        spool.parent.mkdir(parents=True, exist_ok=True)
+        with spool.open("a") as handle:
+            handle.write(json.dumps(line) + "\n")
+    except OSError:
+        return  # fail open
+
+
+def state_file_block(session_id):
+    """The controller-kept state block for `session_id`, prefixed with the
+    file's mtime and the re-read instruction, or the instruction alone when
+    no state file exists yet. Bounded: at most STATE_FILE_MAX bytes are read."""
+    safe = "".join(ch if ch.isalnum() or ch in ".-_" else "_" for ch in session_id)
+    path = RUNTIME / "context" / "state" / safe / "current.txt"
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            text = handle.read(STATE_FILE_MAX)
+        written = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(path.stat().st_mtime))
+    except OSError:
+        return STATE_MISSING_HINT
+    return (STATE_HINT % written) + "\n\n" + text.rstrip("\n")
+
+
+def state_coverage(session_id):
+    """``(built_at, spool_offset)`` from the coverage sidecar beside the
+    state file, or None when it is missing or unreadable (fail open)."""
+    safe = "".join(ch if ch.isalnum() or ch in ".-_" else "_" for ch in session_id)
+    try:
+        with (RUNTIME / "context" / "state" / safe / "current.json").open(
+                "r", encoding="utf-8", errors="replace") as handle:
+            document = json.loads(handle.read(COVERAGE_READ_MAX))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    built_at = document.get("built_at")
+    offset = document.get("spool_offset")
+    if isinstance(built_at, bool) or not isinstance(built_at, (int, float)) \
+            or built_at <= 0 or isinstance(offset, bool) \
+            or not isinstance(offset, (int, float)) or offset < 0:
+        return None
+    return built_at, int(offset)
+
+
+def captured_requests(session_id, offset):
+    """The user prompt texts spooled for this session after `offset` bytes
+    were ingested, oldest first (newest last): ``(texts, omitted)``, or None
+    when the spool cannot be read. Bounded: only the spool's last
+    CAPTURED_SCAN_MAX bytes past the offset are scanned, each prompt is cut
+    at CAPTURED_TEXT_MAX characters, the newest CAPTURED_MAX_ENTRIES survive
+    and their lines together cap at CAPTURED_MAX_BYTES (the oldest drop
+    first, counted as omitted). A corrupt line is skipped, never fatal; a
+    spool smaller than the recorded offset — or one whose offset no longer
+    lands on a line boundary — was truncated or replaced and is re-scanned
+    from zero (the controller's own ingest rule)."""
+    safe = "".join(ch if ch.isalnum() or ch in ".-_" else "_" for ch in session_id)
+    try:
+        with (RUNTIME / "context" / "spool" / (safe + ".jsonl")).open("rb") as handle:
+            size = handle.seek(0, 2)
+            start = offset if size >= offset else 0
+            if start > 0:
+                handle.seek(start - 1)
+                if handle.read(1) != b"\n":
+                    start = 0  # not a line boundary: the spool was replaced
+            begin = max(start, size - CAPTURED_SCAN_MAX)
+            handle.seek(begin)
+            data = handle.read()
+    except OSError:
+        return None
+    if begin > start:
+        cut = data.find(b"\n")  # the scan began mid-line: skip the fragment
+        data = data[cut + 1:] if cut >= 0 else b""
+    texts = []
+    for raw in data.split(b"\n")[:-1]:  # an incomplete final line is not consumed
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue  # a corrupt line is skipped
+        if isinstance(row, dict) and row.get("record") == "user_prompt" \
+                and row.get("session_id") == session_id \
+                and isinstance(row.get("prompt"), str) and row["prompt"].strip():
+            texts.append(row["prompt"][:CAPTURED_TEXT_MAX])
+    omitted = max(0, len(texts) - CAPTURED_MAX_ENTRIES)
+    lines = ["- " + text for text in texts[omitted:]]  # the newest survive
+    while len(lines) > 1 \
+            and len("\n".join(lines).encode("utf-8")) > CAPTURED_MAX_BYTES:
+        lines.pop(0)  # the byte bound drops the oldest first
+        omitted += 1
+    return [line[2:] for line in lines], omitted
+
+
+def captured_section(session_id, offset):
+    """The section listing the user requests captured after the state block
+    was built, or None when it cannot be built (fail open: the block and the
+    age line are injected without it)."""
+    found = captured_requests(session_id, offset)
+    if found is None:
+        return None
+    texts, omitted = found
+    entries = ["- " + text for text in texts] or ["- (none)"]
+    if omitted:
+        entries.append("(%d more captured requests not shown)" % omitted)
+    return "\n".join([CAPTURED_HEADING + ":"] + entries)
+
+
+def state_age_line(session_id, built_at):
+    """The block's age and the re-read instruction, from the sidecar's
+    built_at or else the state file's own mtime; None when neither is
+    readable."""
+    if isinstance(built_at, bool) or not isinstance(built_at, (int, float)) \
+            or built_at <= 0:
+        safe = "".join(ch if ch.isalnum() or ch in ".-_" else "_" for ch in session_id)
+        try:
+            built_at = (RUNTIME / "context" / "state" / safe / "current.txt").stat().st_mtime
+        except OSError:
+            return None
+    try:
+        seconds = max(0, int(time.time() - built_at))
+    except (OverflowError, ValueError):
+        return None
+    return STATE_AGE_LINE % seconds
+
+
+def reinjection_block(session_id):
+    """The compact re-injection: the state block, then the user requests
+    captured after it was built (not yet ingested by the controller), then
+    the block's age line. Fail open: a missing or unreadable sidecar or
+    spool keeps the block plus the age line."""
+    text = state_file_block(session_id)
+    if text == STATE_MISSING_HINT:
+        return text
+    coverage = state_coverage(session_id)
+    parts = [text]
+    if coverage is not None:
+        section = captured_section(session_id, coverage[1])
+        if section:
+            parts.append(section)
+    age = state_age_line(session_id, coverage[0] if coverage is not None else None)
+    if age:
+        parts.append(age)
+    return "\n\n".join(parts)
+
+
+def advice_file_path(session_id):
+    """The controller-kept advice record for `session_id` (beside the state
+    file), bounded to ADVICE_READ_MAX bytes when read."""
+    safe = "".join(ch if ch.isalnum() or ch in ".-_" else "_" for ch in session_id)
+    return RUNTIME / "context" / "state" / safe / "advice.json"
+
+
+def advice_delivered(session_id, boundary_id):
+    """Whether the spool already carries an advice_shown line for this
+    boundary: the hook's own delivery memory (never SQLite). Only the spool
+    tail is scanned; a malformed line is simply not a delivery."""
+    safe = "".join(ch if ch.isalnum() or ch in ".-_" else "_" for ch in session_id)
+    try:
+        with (RUNTIME / "context" / "spool" / (safe + ".jsonl")).open(
+                "r", encoding="utf-8", errors="replace") as handle:
+            size = handle.seek(0, 2)
+            handle.seek(max(0, size - ADVICE_SPOOL_SCAN))
+            tail = handle.read()
+    except OSError:
+        return False
+    for line in tail.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("record") == "advice_shown" \
+                and row.get("boundary_event_id") == boundary_id:
+            return True
+    return False
+
+
+def advice_spool(host, session_id, boundary_id):
+    """Append ONE advice_shown line to the session's spool file: the durable
+    one-shot memory of the delivered reminder. Fail open, always."""
+    safe = "".join(ch if ch.isalnum() or ch in ".-_" else "_" for ch in session_id)
+    line = {"record": "advice_shown", "session_id": session_id, "host": host,
+            "boundary_event_id": boundary_id, "event_id": uuid.uuid4().hex,
+            "timestamp": time.time()}
+    try:
+        spool = RUNTIME / "context" / "spool" / (safe + ".jsonl")
+        spool.parent.mkdir(parents=True, exist_ok=True)
+        with spool.open("a") as handle:
+            handle.write(json.dumps(line) + "\n")
+    except OSError:
+        return  # fail open
+
+
+def deliver_advice(host, cwd):
+    """UserPromptSubmit: deliver the controller's bounded compaction advice
+    exactly once per boundary_event_id, as the event's one JSON object.
+    Returns True when it emitted, so main prints at most one object."""
+    marker = _enrolled_session(repo_root(cwd))
+    session_id = marker.get("session_id") if isinstance(marker, dict) else None
+    if not isinstance(session_id, str) or not session_id:
+        return False
+    try:
+        with advice_file_path(session_id).open(
+                "r", encoding="utf-8", errors="replace") as handle:
+            advice = json.loads(handle.read(ADVICE_READ_MAX))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(advice, dict):
+        return False
+    boundary = advice.get("boundary_event_id")
+    if not isinstance(boundary, str) or not boundary:
+        return False
+    if advice_delivered(session_id, boundary):
+        return False
+    text = advice.get("reminder")
+    if not isinstance(text, str) or not text.strip():
+        return False
+    text = text.encode("utf-8")[:ADVICE_MAX].decode("utf-8", errors="ignore")
+    emit("UserPromptSubmit", additionalContext=text)
+    advice_spool(host, session_id, boundary)
+    return True
+
+
+def session_status(host, cwd, source=None):
+    """SessionStart: one line per active item, then the no-edit line; on a
+    compaction boundary (source == compact) the enrolled session's state
+    block is merged into the same single JSON object."""
+    root = repo_root(cwd)
+    if root is None:
+        return
+    lines = []
+    call = active_call(RUNTIME, root)
+    if call:
+        title = ' "%s"' % call["title"] if call["title"] else ""
+        lines.append("Worker call %s%s (since %s): %s"
+                     % (call["id"], title, _when(call["since"]),
+                        wait_line(host, call["id"])))
+    loop = running_loop(RUNTIME, root)
+    if loop:
+        # The wait always covers the whole loop, including the gaps between
+        # calls (issue 026); the current call is descriptive only.
+        current = loop["current_call"]
+        middle = "current worker call %s" % current if current else "between calls"
+        lines.append("Fix loop %s (round %s), %s: %s"
+                     % (loop["id"], loop["rounds_used"], middle,
+                        wait_line(host, loop["id"])))
+    job = job_claim(RUNTIME, root)
+    if job:
+        lines.append("Headless job %s (%s): %s" % (job["id"], job["status"], job["objective"]))
+    compacting = source == COMPACT_SOURCE
+    state_lines = []
+    if compacting:
+        marker = _enrolled_session(root)
+        session_id = marker.get("session_id") if isinstance(marker, dict) else None
+        if isinstance(session_id, str) and session_id:
+            state_lines = ["", reinjection_block(session_id)]
+            compaction_spool(host, session_id, COMPACT_SOURCE)
+    if not lines and not state_lines:
+        return
+    emit("SessionStart", additionalContext="\n".join(
+        lines + ([NO_EDIT_LINE] if lines else []) + state_lines))
+
+
+def _inside(path, directory):
+    """Whether resolved `path` is `directory` itself or below it.
+
+    Both sides are resolved first and compared as path components: a string
+    prefix would wrongly exempt `.trypulacion-x` beside the real drafts
+    directory and miss paths that differ only through a symlink. Python
+    >= 3.8 has no Path.is_relative_to, so relative_to plus ValueError.
+    """
+    try:
+        Path(path).resolve().relative_to(Path(directory).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return True
+
+
+def patch_paths(text):
+    """Every file path an apply_patch text touches, in patch order."""
+    paths = []
+    for line in text.splitlines():
+        for marker in PATCH_MARKERS:
+            if line.startswith(marker):
+                path = line[len(marker):].strip()
+                if path:
+                    paths.append(path)
+                break
+    return paths
+
+
+def edit_targets(cwd, payload, host=None):
+    """The absolute paths an edit tool call touches; [cwd] when none is found.
+
+    Claude's tools carry one file_path or notebook_path. A Codex apply_patch
+    carries its whole patch text in the first string field of tool_input
+    (input, patch or command); every Add/Update/Delete/Move-to line names a
+    target. Relative paths resolve against cwd.
+    """
+    tool_input = payload.get("tool_input")
+    paths = []
+    if isinstance(tool_input, dict):
+        if str(payload.get("tool_name") or "") == "apply_patch":
+            keys = ("input", "patch", "command", "patch_text") if host == "jcode" else ("input", "patch", "command")
+            for key in keys:
+                text = tool_input.get(key)
+                if isinstance(text, str):
+                    paths.extend(patch_paths(text))
+                    break
+        else:
+            keys = ("file_path", "notebook_path", "path") if host == "pi" else ("file_path", "notebook_path")
+            for key in keys:
+                if isinstance(tool_input.get(key), str):
+                    paths.append(tool_input[key])
+    return [path if os.path.isabs(path) else str(Path(cwd) / path)
+            for path in paths] or [cwd]
+
+
+def deny_reason(host, call, loop):
+    """The deny text: what is active, the exact wait, and how to stop it."""
+    if call:
+        title = ' "%s"' % call["title"] if call["title"] else ""
+        what = "worker call %s%s (since %s)" % (call["id"], title,
+                                                _when(call["since"]))
+        ident = call["id"]
+    else:
+        current = loop["current_call"]
+        what = "fix loop %s (round %s)%s" % (
+            loop["id"], loop["rounds_used"],
+            ", current worker call %s" % current if current else "")
+        ident = loop["id"]
+    return ("A %s is active in this repository; do not edit it while it runs. "
+            "Wait once: %s. Or stop it: %s. Stage and feedback drafts under "
+            ".trypulacion/ of this repository stay editable."
+            % (what, wait_line(host, ident),
+               STOP_COMMAND.format(launcher=LAUNCHER, ident=ident)))
+
+
+def edit_guard(host, cwd, payload):
+    """PreToolUse on edit tools: deny edits where a call or loop is active.
+
+    Every target of the call is checked (a patch may touch several
+    repositories); each target whose repository is busy denies the call,
+    unless it is a stage or feedback draft under that repository's
+    .trypulacion/ (or the former .agent-manager/). Never emits additionalContext
+    on PreToolUse. Returns
+    True when it emitted the one denial, so main prints at most one JSON
+    object per event.
+    """
+    tool = str(payload.get("tool_name") or "")
+    if tool not in EDIT_TOOLS and not (host in ("pi", "jcode") and tool in ("edit", "write")):
+        return False
+    for target in edit_targets(cwd, payload, host):
+        root = repo_root(target)
+        if root is None:
+            continue
+        call = active_call(RUNTIME, root)
+        loop = None if call else running_loop(RUNTIME, root)
+        if call is None and loop is None:
+            continue
+        if any(_inside(target, Path(root) / name) for name in DRAFT_NAMES):
+            continue
+        emit("PreToolUse", permissionDecision="deny",
+             permissionDecisionReason=deny_reason(host, call, loop))
+        return True
+    return False
+
+
+def shell_tokens(command):
+    """shlex tokens of `command`, or None when its quoting cannot be parsed."""
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return None
+
+
+def shell_commands(payload):
+    """The shell commands a PreToolUse payload would run: a list for a tool
+    that reaches a shell (Bash; Context Mode's command runners, Stage 5 Task
+    6b), an empty list for a ctx_execute call in a known non-shell
+    interpreter language (CTX_SCRIPT_LANGUAGES — its runtime runs a script
+    file; the write sandbox bounds it, not these guards), None for any other
+    tool. A ctx_execute payload in ANY other language — "shell", a shell
+    family name, an arbitrary PATH runtime the schema accepts, or a missing
+    or non-string language — counts as shell-reaching (review 59821c5c09f5:
+    the language schema is open-ended and a runtime runs [runtime, "-c",
+    code]). String extraction only — bounded, no subprocess."""
+    name = str(payload.get("tool_name") or "")
+    tool_input = payload.get("tool_input")
+    tool_input = tool_input if isinstance(tool_input, dict) else {}
+    if name == "Bash":
+        command = tool_input.get("command")
+        return [command] if isinstance(command, str) else None
+    if name not in CTX_EXECUTE_TOOLS:
+        return None
+    if name.endswith("__ctx_execute"):
+        language = tool_input.get("language")
+        if isinstance(language, str) and language.strip().lower() in CTX_SCRIPT_LANGUAGES:
+            return []
+        code = tool_input.get("code")
+        return [code] if isinstance(code, str) else None
+    commands = tool_input.get("commands")
+    if isinstance(commands, list):
+        return [command for command in commands if isinstance(command, str)]
+    return None
+
+
+def wait_seconds(tokens):
+    """The last effective --timeout value of a wait command, or None.
+
+    The harness CLI parses with argparse, where a repeated option keeps its
+    last value (`--timeout 5 --timeout 7200` waits 7200 s), so the guard must
+    judge the same last value; quoted values count (`--timeout "5"`). A value
+    that is not a number counts as absent (argparse would refuse the command).
+    """
+    seconds = None
+    for index, token in enumerate(tokens):
+        value = None
+        if token == "--timeout" and index + 1 < len(tokens):
+            value = tokens[index + 1]
+        elif token.startswith("--timeout="):
+            value = token.split("=", 1)[1]
+        if value is None:
+            continue
+        try:
+            seconds = float(value)
+        except ValueError:
+            seconds = None
+    return seconds
+
+
+def background_wait(command):
+    """The same wait command in its one allowed form: long, --show, background."""
+    corrected = re.sub(r"--timeout(?:\s+|=)\S+", "", command).rstrip()
+    return corrected + " --timeout %d --show" % claude_wait_seconds()
+
+
+def polling_wait(command):
+    """Whether `command` runs a harness `worker wait`, by any launcher spelling.
+
+    The launcher (a path ending in trypulacion, or the former agent-manager) or
+    the bare word may carry global options before the `worker wait` subcommand,
+    so it is enough that a harness token appears anywhere before the
+    `worker wait` words.
+    """
+    match = WORKER_WAIT.search(command)
+    return bool(match and HARNESS_TOKEN.search(command[:match.start()]))
+
+
+def wait_guard(host, cwd, payload):
+    """PreToolUse on the shell-running tools (Bash and Context Mode's command
+    runners, Stage 5 Task 6b), Claude only: deny polling foreground worker
+    waits.
+
+    Codex has no background flag; its single long-lived wait is taught by the
+    start reminder instead, so this guard never denies there. A --timeout of
+    QUICK_PEEK_SECONDS or less is a quick status peek and stays allowed. A
+    background wait is exempt through the tool's OWN field, scoped per tool
+    (Task 6b review carry-over): Bash's run_in_background only for Bash, and
+    Context Mode's `background` boolean only for its command runners
+    (ctx_execute's schema carries it — src/core/tools/execute.ts at 157464a3;
+    review 59821c5c09f5) — so a Bash payload claiming `background`, or a
+    ctx_execute/ctx_batch payload claiming run_in_background, is a foreground
+    poll and is denied. A foreground wait through ctx_execute (any
+    shell-reaching language) is
+    denied with the same redirect to the one allowed wait; like every hook it
+    stays silent outside harness repositories (Review Focus 4). Returns True
+    when it emitted the denial, so main prints at most one JSON object per
+    event.
+    """
+    if host != "claude":
+        return False
+    commands = shell_commands(payload)
+    if not commands:
+        return False
+    name = str(payload.get("tool_name") or "")
+    tool_input = payload.get("tool_input")
+    background = isinstance(tool_input, dict) and (
+        (name == "Bash" and tool_input.get("run_in_background") is True)
+        or (name in CTX_EXECUTE_TOOLS and tool_input.get("background") is True))
+    for command in commands:
+        if not polling_wait(command):
+            continue
+        if background:
+            return False
+        tokens = shell_tokens(command)
+        if tokens is None:
+            continue  # unparseable quoting: fail open, never deny
+        seconds = wait_seconds(tokens)
+        if seconds is not None and seconds <= QUICK_PEEK_SECONDS:
+            continue
+        root = repo_root(cwd)
+        if root is None or not uses_harness(root):
+            return False
+        emit("PreToolUse", permissionDecision="deny",
+             permissionDecisionReason=POLLING_DENY % background_wait(command))
+        return True
+    return False
+
+
+def git_invocation(tokens):
+    """The (subcommand, arguments) of a git invocation in `tokens`, or None.
+
+    The git token is the bare word `git` or a path ending in `/git`. Git's
+    global options are skipped before the subcommand: `-C X`, `-c K=V`,
+    `--git-dir X` and `--work-tree X` take a value (space form; the equals
+    form is matched as a prefix), while `--no-pager` stands alone. A part
+    that only names global options has no subcommand.
+    """
+    start = None
+    for index, token in enumerate(tokens):
+        if token == "git" or token.endswith("/git"):
+            start = index + 1
+            break
+    if start is None:
+        return None
+    index = start
+    while index < len(tokens):
+        token = tokens[index]
+        if token in GIT_GLOBAL_VALUE_OPTIONS:
+            index += 2
+            continue
+        if token in GIT_GLOBAL_OPTIONS or token.startswith(GIT_GLOBAL_EQUALS_PREFIXES):
+            index += 1
+            continue
+        return token, tokens[index + 1:]
+    return None
+
+
+def git_write(tokens):
+    """The denied Git write these tokens would run, or None when allowed.
+
+    The plan's table, exactly: the flat denied subcommands; `stash` except
+    list/show; `worktree add/remove/prune`; `branch` with a write flag;
+    `tag` with any argument other than -l/--list; `update-ref`.
+    """
+    found = git_invocation(tokens)
+    if found is None:
+        return None
+    subcommand, arguments = found
+    if subcommand in DENIED_GIT_SUBCOMMANDS:
+        return subcommand
+    if subcommand == "stash":
+        if not arguments or arguments[0] not in STASH_READ_SUBCOMMANDS:
+            return "stash"
+        return None
+    if subcommand == "worktree":
+        if arguments and arguments[0] in WORKTREE_WRITE_SUBCOMMANDS:
+            return "worktree " + arguments[0]
+        return None
+    if subcommand == "branch":
+        if any(argument in BRANCH_WRITE_FLAGS for argument in arguments):
+            return "branch"
+        return None
+    if subcommand == "tag":
+        if any(argument not in TAG_LIST_FLAGS for argument in arguments):
+            return "tag"
+        return None
+    return None
+
+
+def git_guard(host, cwd, payload):
+    """PreToolUse on the shell-running tools (Bash and Context Mode's command
+    runners, Stage 5 Task 6b), both hosts: refuse accidental Git writes.
+
+    Each command the tool would run (Bash's `command`; Context Mode's
+    ctx_execute `code` for any shell-reaching language and each command of a
+    ctx_batch `commands` list) is split on &&, ||, ;, | and newlines and each
+    part is tokenized with shlex (plain whitespace when the quoting cannot be
+    parsed); a denied subcommand anywhere denies the call. The explicit
+    opt-in is the exact command prefix AGENT_MANAGER_GIT_OK=1. The guard
+    parses strings only: it never runs any Git command, and the harness's
+    own Git calls never pass through host tools. An anti-accident rail
+    (AM-001), not a security control; like every hook it stays silent
+    outside harness repositories (Review Focus 4). Returns True when it
+    emitted the denial, so main prints at most one JSON object per event.
+    """
+    commands = shell_commands(payload)
+    if not commands:
+        return False
+    root = repo_root(cwd)
+    if root is None or not uses_harness(root):
+        return False
+    for command in commands:
+        if command.startswith(GIT_OK_PREFIX):
+            continue
+        for part in GIT_SPLIT.split(command):
+            tokens = shell_tokens(part)
+            if tokens is None:
+                tokens = part.split()  # unparseable quoting: plain whitespace
+            write = git_write(tokens)
+            if write:
+                emit("PreToolUse", permissionDecision="deny",
+                     permissionDecisionReason=GIT_WRITE_DENY % write)
+                return True
+    return False
+
+
+def first_json_object(text):
+    """The first JSON object in `text`, or None (CLI output may carry prose)."""
+    decoder = json.JSONDecoder()
+    for index, character in enumerate(text):
+        if character != "{":
+            continue
+        try:
+            value, _ = decoder.raw_decode(text, index)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return None
+
+
+def response_text(payload):
+    """The PostToolUse response text: tool_response, or else its stdout/output."""
+    response = payload.get("tool_response")
+    if isinstance(response, dict):
+        for key in ("stdout", "output"):
+            if isinstance(response.get(key), str):
+                return response[key]
+        return None
+    return response if isinstance(response, str) else None
+
+
+def start_reminder(host, cwd, payload):
+    """PostToolUse on Bash: after a start, remind how to wait once.
+
+    The FIRST JSON object of the response must carry status "started" (the
+    CLI prints one JSON object; raw formatting like compact separators is not
+    status semantics) and its id becomes Task 1's single-wait instruction
+    (wait_line). A loop start reports both call_id and loop_id; the loop id is
+    preferred because the wait must cover the whole loop (issue 026). Refusals
+    (their own object reports another status), prose without a started object
+    and non-start commands stay silent, and the hook never starts a wait or
+    call itself (Decision 7).
+    """
+    if str(payload.get("tool_name") or "") != "Bash":
+        return
+    tool_input = payload.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(command, str) \
+            or not any(marker in command for marker in START_COMMANDS):
+        return
+    text = response_text(payload)
+    if not isinstance(text, str):
+        return
+    started = first_json_object(text)
+    if not started or started.get("status") != "started":
+        return
+    root = repo_root(cwd)
+    if root is None or not uses_harness(root):
+        return
+    ident = None
+    for key in ("loop_id", "call_id"):
+        value = started.get(key)
+        if isinstance(value, str) and value:
+            ident = value
+            break
+    if ident is None:
+        return
+    emit("PostToolUse", additionalContext=wait_line(host, ident))
+
+
+def main(argv):
+    host = event = None
+    arguments = list(argv)
+    while arguments:
+        argument = arguments.pop(0)
+        if argument == "--host" and arguments:
+            host = arguments.pop(0)
+        elif argument in EVENTS:
+            event = argument
+    if host not in HOSTS or event not in EVENTS:
+        return
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        return
+    if not isinstance(payload, dict):
+        return
+    if host == "jcode" and event == "PreToolUse" and os.environ.get("JCODE_HOOK_TOOL_NAME"):
+        payload = {"tool_name": os.environ["JCODE_HOOK_TOOL_NAME"], "tool_input": payload,
+                   "cwd": os.environ.get("JCODE_HOOK_CWD") or os.getcwd()}
+    cwd = str(payload.get("cwd") or os.getcwd())
+    if event == "SessionStart":
+        session_status(host, cwd, source=payload.get("source"))
+    elif event == "PostCompact":
+        # Codex's mid-turn compaction event: its output schema carries no
+        # additionalContext, so the hook only records the compaction durably
+        # (the harness-command notice takes over on the next command).
+        marker = _enrolled_session(repo_root(cwd))
+        session_id = marker.get("session_id") if isinstance(marker, dict) else None
+        if isinstance(session_id, str) and session_id:
+            compaction_spool(host, session_id, payload.get("trigger") or "postcompact")
+    elif event == "PreToolUse":
+        for guard in (edit_guard, wait_guard, git_guard):
+            if guard(host, cwd, payload):
+                break  # at most one JSON object per event
+    elif event == "PostToolUse":
+        start_reminder(host, cwd, payload)
+    elif event == "UserPromptSubmit":
+        prompt_spool(host, cwd, payload)
+        deliver_advice(host, cwd)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except Exception:
+        pass  # hooks fail open: any error means exit 0 with no output
